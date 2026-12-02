@@ -1,0 +1,85 @@
+# 路径: .github/workflows/build-from-zip.yml
+# 用法: 仓库里只放 project.zip 和本文件。上传/更新 project.zip 后自动解压并构建;
+#       也可在 Actions 页手动 Run workflow。
+name: Build from project.zip
+
+on:
+  push:
+    paths:
+      - project.zip
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 构建类型
+        type: choice
+        options: [debug, release]
+        default: debug
+      pty:
+        description: 编译伪终端库（需要 NDK，首次会多花几分钟）
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unpack project.zip
+        run: |
+          if [ ! -f project.zip ]; then
+            echo "仓库根目录里没有 project.zip" >&2
+            exit 1
+          fi
+          mkdir -p build_src
+          unzip -q project.zip -d build_src
+          # zip 里还有 plugin-sdk/gradlew 等子项目, 取路径最短的那个 (项目根)
+          GRADLEW="$(find build_src -maxdepth 3 -name gradlew | awk '{print length($0) " " $0}' | sort -n | head -1 | cut -d' ' -f2-)"
+          if [ -z "$GRADLEW" ]; then
+            echo "zip 里找不到 gradlew, 确认它是完整项目" >&2
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$GRADLEW")" >> "$GITHUB_ENV"
+
+      - name: Resolve options
+        run: |
+          TYPE="${{ github.event.inputs.build_type }}"
+          PTY="${{ github.event.inputs.pty }}"
+          # push 触发时没有输入: 默认 debug + 伪终端
+          echo "BUILD_TYPE=${TYPE:-debug}" >> "$GITHUB_ENV"
+          echo "WITH_PTY=${PTY:-true}" >> "$GITHUB_ENV"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Build
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD || secrets.RELEASE_STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS || secrets.KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD || secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x build-mp.sh gradlew
+          FLAGS="$BUILD_TYPE"
+          if [ "$WITH_PTY" = "true" ]; then FLAGS="$FLAGS --bundle-pty"; fi
+          ./build-mp.sh $FLAGS
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MP-Manager-APK
+          path: ${{ env.PROJECT_DIR }}/dist/*.apk
+          if-no-files-found: error
+
+      - name: Upload prebuilt PTY libraries
+        if: env.WITH_PTY == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmp_pty-prebuilt
+          path: ${{ env.PROJECT_DIR }}/app/src/main/jniLibs/*/libmp_pty.so
+          if-no-files-found: ignore
